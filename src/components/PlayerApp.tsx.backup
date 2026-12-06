@@ -1,0 +1,1234 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import type { LocalLibraryPayload, LocalTrack } from "@/lib/localLibrary";
+import {
+  deleteStoredTrack,
+  deviceStorageAvailable,
+  getStoredTrack,
+  listStoredTracks,
+  requestDeviceStoragePersistence,
+  saveStoredTrack,
+  type StoredTrack,
+} from "@/lib/deviceStore";
+import { Icon, type IconName } from "./Icons";
+import { formatBytes, formatTime } from "@/lib/format";
+
+type View = "library" | "import" | "favorites" | "downloads" | "settings" | "playlists";
+type SearchResult = { id: string; title: string; channel: string; duration: number; thumbnail: string; url: string };
+type Playlist = {
+  id: string;
+  name: string;
+  description: string;
+  accent: string;
+  trackIds: string[];
+  createdAt: string;
+  cover?: string;
+  sourceUrl?: string;
+  status?: "importing" | "ready";
+  expectedTracks?: number;
+};
+
+const FAV_KEY = "muzic-favorites";
+const VOLUME_KEY = "muzic-volume";
+
+function loadFavorites(): Record<string, boolean> {
+  try {
+    return JSON.parse(window.localStorage.getItem(FAV_KEY) ?? "{}") as Record<string, boolean>;
+  } catch {
+    return {};
+  }
+}
+
+function loadVolume(): number {
+  try {
+    const value = Number(window.localStorage.getItem(VOLUME_KEY));
+    return Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.82;
+  } catch {
+    return 0.82;
+  }
+}
+
+const NAV: { id: View; label: string; icon: IconName }[] = [
+  { id: "library", label: "Library", icon: "disc" },
+  { id: "import", label: "Import", icon: "search" },
+  { id: "favorites", label: "Favorites", icon: "heart" },
+  { id: "playlists", label: "Playlists", icon: "list" },
+  { id: "downloads", label: "Folder", icon: "download" },
+  { id: "settings", label: "Settings", icon: "settings" },
+];
+
+async function api<T = Record<string, unknown>>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init);
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  if (!response.ok) throw new Error(data.error ?? "Request failed");
+  return data;
+}
+
+export default function PlayerApp({ initial }: { initial: LocalLibraryPayload }) {
+  const [library, setLibrary] = useState(initial);
+  const [deviceTracks, setDeviceTracks] = useState<LocalTrack[]>([]);
+  const [view, setView] = useState<View>("library");
+  const [query, setQuery] = useState("");
+  const [currentId, setCurrentId] = useState(initial.tracks[0]?.id ?? "");
+  const [playing, setPlaying] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(initial.tracks[0]?.duration ?? 0);
+  const [volume, setVolume] = useState(loadVolume);
+  const [favOverrides, setFavOverrides] = useState<Record<string, boolean>>(loadFavorites);
+  const [muted, setMuted] = useState(false);
+  const [repeat, setRepeat] = useState<"off" | "all" | "one">("off");
+  const [shuffle, setShuffle] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [importUrl, setImportUrl] = useState("");
+  const [importQuery, setImportQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchResult[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [importing, setImporting] = useState<string[]>([]);
+
+  // Playlist state
+  const [playlists, setPlaylists] = useState<Playlist[]>(initial.playlists ?? []);
+  const [playlistDetail, setPlaylistDetail] = useState<Playlist | null>(null);
+  const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
+  const [createPlaylistName, setCreatePlaylistName] = useState("");
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blobUrls = useRef(new Map<string, string>());
+
+  const tracks = useMemo(() => {
+    const serverIds = new Set(library.tracks.map((t) => t.id));
+    const merged = [...deviceTracks.filter((t) => !serverIds.has(t.id)), ...library.tracks];
+    return merged.sort((a, b) => a.title.localeCompare(b.title));
+  }, [deviceTracks, library.tracks]);
+
+  const queueIds = useMemo(() => tracks.map((t) => t.id), [tracks]);
+
+  const stats = useMemo(
+    () => ({
+      libraryCount: tracks.length,
+      totalPlays: tracks.reduce((sum, t) => sum + t.plays, 0),
+      totalSize: tracks.reduce((sum, t) => sum + t.size, 0),
+    }),
+    [tracks],
+  );
+
+  const current = useMemo(() => tracks.find((t) => t.id === currentId) ?? tracks[0], [tracks, currentId]);
+
+  const isFavorite = useCallback(
+    (track: LocalTrack) => (track.id in favOverrides ? favOverrides[track.id] : track.favorite),
+    [favOverrides],
+  );
+
+  const favorites = useMemo(() => tracks.filter(isFavorite), [tracks, isFavorite]);
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  const storedToLocal = useCallback((stored: StoredTrack): LocalTrack => ({
+    id: stored.id,
+    slug: stored.id,
+    title: stored.title,
+    artist: stored.artist,
+    album: stored.album,
+    genre: stored.genre,
+    duration: stored.duration,
+    cover: stored.cover,
+    tone: stored.tone,
+    src: `device:${stored.id}`,
+    plays: stored.plays,
+    favorite: stored.favorite,
+    isLocal: true,
+    sourceUrl: stored.sourceUrl,
+    metadata: stored.metadata ?? {},
+    fileName: stored.fileName,
+    size: stored.size,
+    createdAt: new Date(stored.createdAt),
+  }), []);
+
+  const reloadDeviceTracks = useCallback(async () => {
+    if (!deviceStorageAvailable()) return;
+    try {
+      const items = await listStoredTracks();
+      for (const stored of items) {
+        if (!blobUrls.current.has(stored.id) && stored.blob.size > 0) {
+          blobUrls.current.set(stored.id, URL.createObjectURL(stored.blob));
+        }
+      }
+      setDeviceTracks(items.filter((stored) => stored.blob.size > 0).map(storedToLocal));
+    } catch { /* keep last known good state */ }
+  }, [storedToLocal]);
+
+  useEffect(() => {
+    void requestDeviceStoragePersistence();
+  }, []);
+
+  useEffect(() => {
+    if (!deviceStorageAvailable()) return;
+    let cancelled = false;
+    listStoredTracks()
+      .then((items) => {
+        if (cancelled) return;
+        for (const stored of items) {
+          if (!blobUrls.current.has(stored.id) && stored.blob.size > 0) {
+            blobUrls.current.set(stored.id, URL.createObjectURL(stored.blob));
+          }
+        }
+        setDeviceTracks(items.filter((stored) => stored.blob.size > 0).map(storedToLocal));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [storedToLocal]);
+
+  const resolveTrackSrc = useCallback(async (track: LocalTrack): Promise<string> => {
+    if (!track.src.startsWith("device:")) return track.src;
+    const id = track.src.slice("device:".length);
+    const cached = blobUrls.current.get(id);
+    if (cached) return cached;
+    const stored = await getStoredTrack(id);
+    if (!stored || stored.blob.size === 0) {
+      throw new Error("Device audio blob is missing");
+    }
+    const url = URL.createObjectURL(stored.blob);
+    blobUrls.current.set(id, url);
+    return url;
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    try {
+      const data = (await fetch("/api/library").then((r) => r.json())) as LocalLibraryPayload;
+      setLibrary(data);
+      setPlaylists(data.playlists ?? []);
+    } catch { /* keep last known good state */ }
+  }, []);
+
+  const refreshPlaylists = useCallback(async () => {
+    try {
+      const data = (await fetch("/api/playlists").then((r) => r.json())) as Playlist[];
+      setPlaylists(data);
+    } catch { /* keep last known good state */ }
+  }, []);
+
+  const createPlaylist = useCallback(async (name: string) => {
+    if (!name.trim()) return;
+    try {
+      const data = await api<{ playlist: Playlist }>("/api/playlists", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      setPlaylists((prev) => [...prev, data.playlist]);
+      setShowCreatePlaylist(false);
+      setCreatePlaylistName("");
+      notify(`Playlist "${data.playlist.name}" created`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Failed to create playlist");
+    }
+  }, [notify]);
+
+  const updatePlaylist = useCallback(async (id: string, updates: Partial<Playlist>) => {
+    try {
+      const data = await api<{ playlist: Playlist }>(`/api/playlists/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates),
+      });
+      setPlaylists((prev) => prev.map((p) => (p.id === id ? data.playlist : p)));
+      if (playlistDetail?.id === id) setPlaylistDetail(data.playlist);
+      notify("Playlist updated");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Failed to update playlist");
+    }
+  }, []);
+
+  const deletePlaylist = useCallback(async (id: string) => {
+    try {
+      await api(`/api/playlists/${id}`, { method: "DELETE" });
+      setPlaylists((prev) => prev.filter((p) => p.id !== id));
+      if (playlistDetail?.id === id) setPlaylistDetail(null);
+      notify("Playlist deleted");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Failed to delete playlist");
+    }
+  }, []);
+
+  const openPlaylistDetail = useCallback(async (id: string) => {
+    try {
+      const data = await api<Playlist>(`/api/playlists/${id}`);
+      setPlaylistDetail(data);
+      setView("playlists");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Failed to load playlist");
+    }
+  }, []);
+
+  const playPlaylist = useCallback((trackIds: string[]) => {
+    if (trackIds.length === 0) return;
+    // Find the first track that exists in the current library
+    const firstId = trackIds.find((id) => tracks.some((t) => t.id === id));
+    if (firstId) playById(firstId);
+  }, [tracks, playById]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.volume = muted ? 0 : Math.min(1, volume);
+  }, [volume, muted]);
+
+  const setVolumePersist = useCallback((value: number) => {
+    setVolume(value);
+    try { window.localStorage.setItem(VOLUME_KEY, String(value)); } catch { /* storage full/blocked */ }
+  }, []);
+
+  const playById = useCallback(async (id: string) => {
+    const track = tracks.find((t) => t.id === id);
+    const audio = audioRef.current;
+    if (!track || !audio) return;
+
+    try {
+      if (track.src.startsWith("device:")) {
+        const deviceId = track.src.slice("device:".length);
+        const cached = blobUrls.current.get(deviceId);
+        audio.src = cached ?? await resolveTrackSrc(track);
+      } else {
+        audio.src = track.src;
+      }
+    } catch {
+      notify("Playback unavailable for this track");
+      return;
+    }
+    audio.currentTime = 0;
+    setCurrentId(id);
+    setPosition(0);
+    setDuration(track.duration);
+
+    try {
+      await audio.play();
+    } catch {
+      notify("Playback blocked · press play again");
+    }
+  }, [tracks, resolveTrackSrc, notify]);
+
+  const nextTrack = useCallback((auto = false) => {
+    const index = queueIds.indexOf(currentId);
+    let next: string | null = null;
+
+    if (repeat === "one") {
+      // Stay on current track
+      next = currentId;
+    } else if (shuffle) {
+      // Shuffle: pick random track different from current
+      const options = queueIds.filter((id) => id !== currentId);
+      if (options.length > 0) {
+        next = options[Math.floor(Math.random() * options.length)] ?? null;
+      }
+    } else if (index >= 0 && index < queueIds.length - 1) {
+      // Normal: next track in queue
+      next = queueIds[index + 1];
+    } else if (repeat === "all") {
+      // Repeat all: loop to start
+      next = queueIds[0] ?? null;
+    }
+
+    if (next === null) {
+      if (auto) { audioRef.current?.pause(); notify("End of queue"); }
+      return;
+    }
+    playById(next);
+  }, [queueIds, currentId, shuffle, repeat, playById, notify]);
+
+  const prevTrack = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio && audio.currentTime > 4) { audio.currentTime = 0; setPosition(0); return; }
+    const index = queueIds.indexOf(currentId);
+    const prev = index > 0 ? queueIds[index - 1] : queueIds[queueIds.length - 1];
+    if (prev !== undefined) playById(prev);
+  }, [queueIds, currentId, playById]);
+
+  const togglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      if (!audio.src) { playById(currentId); return; }
+      audio.play().catch(() => notify("Playback unavailable for this source"));
+    } else {
+      audio.pause();
+    }
+  }, [currentId, playById, notify]);
+
+  const seek = useCallback((value: number) => {
+    const audio = audioRef.current;
+    if (audio) audio.currentTime = value;
+    setPosition(value);
+  }, []);
+
+  const toggleFavorite = useCallback((id: string) => {
+    const track = tracks.find((t) => t.id === id);
+    if (!track) return;
+    const value = !isFavorite(track);
+    const next = { ...favOverrides, [id]: value };
+    setFavOverrides(next);
+    try { window.localStorage.setItem(FAV_KEY, JSON.stringify(next)); } catch { /* storage full/blocked */ }
+    if (track.src.startsWith("device:")) {
+      void getStoredTrack(id).then((stored) => {
+        if (stored) return saveStoredTrack({ ...stored, favorite: value });
+      }).catch(() => {});
+    }
+  }, [tracks, favOverrides, isFavorite]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (event.code === "Space") { event.preventDefault(); togglePlay(); }
+      else if (event.code === "ArrowRight") { event.preventDefault(); seek((audioRef.current?.currentTime ?? 0) + 10); }
+      else if (event.code === "ArrowLeft") { event.preventDefault(); seek((audioRef.current?.currentTime ?? 0) - 10); }
+      else if (event.key.toLowerCase() === "m") setMuted((v) => !v);
+      else if (event.key.toLowerCase() === "s") setShuffle((v) => !v);
+      else if (event.key.toLowerCase() === "f") toggleFavorite(currentId);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [togglePlay, seek, currentId]);
+
+  const deleteTrack = useCallback(async (id: string) => {
+    let deletedFromDevice = false;
+    if (deviceTracks.some((t) => t.id === id)) {
+      try {
+        await deleteStoredTrack(id);
+        const url = blobUrls.current.get(id);
+        if (url) { URL.revokeObjectURL(url); blobUrls.current.delete(id); }
+        setDeviceTracks((prev) => prev.filter((t) => t.id !== id));
+        deletedFromDevice = true;
+      } catch {
+        notify("Failed to delete track");
+        return;
+      }
+    }
+    try {
+      await api(`/api/tracks/${id}`, { method: "DELETE" });
+      await refreshLibrary();
+      notify(deletedFromDevice ? "Track deleted from device and folder" : "Track deleted");
+    } catch {
+      if (deletedFromDevice) {
+        await refreshLibrary();
+        notify("Track deleted from device");
+      } else {
+        notify("Failed to delete track");
+      }
+    }
+  }, [deviceTracks, notify, refreshLibrary]);
+
+  const runImportSearch = useCallback(async (override?: string) => {
+    const q = (override ?? importQuery).trim();
+    if (q.length < 2) { notify("Type at least 2 characters to search"); return; }
+    setSearching(true);
+    setSearchResults(null);
+    try {
+      const data = await api<{ results: SearchResult[] }>(`/api/search?q=${encodeURIComponent(q)}`);
+      setSearchResults(data.results ?? []);
+      if (!data.results?.length) notify("No matches found — try another query");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Search failed");
+      setSearchResults([]);
+    } finally {
+      setSearching(false);
+    }
+  }, [importQuery, notify]);
+
+  const importTrack = useCallback(async (url: string) => {
+    if (!url || importing.includes(url)) return;
+    if (tracks.some((t) => t.sourceUrl === url)) {
+      notify("This track is already in your library");
+      return;
+    }
+    setImporting((prev) => [...prev, url]);
+    try {
+      const data = await api<{ track: LocalTrack; remote?: boolean }>("/api/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+
+      // Persist a verified local copy before removing the temporary server file.
+      if (deviceStorageAvailable()) {
+        try {
+          const response = await fetch(data.track.src);
+          if (!response.ok) throw new Error(`Audio fetch failed (${response.status})`);
+          const blob = await response.blob();
+          if (blob.size === 0 || /^(application\/json|text\/html)/i.test(blob.type)) {
+            throw new Error("Downloaded audio is empty or invalid");
+          }
+          const stored: StoredTrack = {
+            id: data.track.id,
+            fileName: data.track.fileName,
+            mime: blob.type || (
+              data.track.fileName.toLowerCase().endsWith(".mp3") ? "audio/mpeg" : "audio/mp4"
+            ),
+            blob,
+            title: data.track.title,
+            artist: data.track.artist,
+            album: data.track.album,
+            genre: data.track.genre,
+            duration: data.track.duration,
+            cover: data.track.cover,
+            tone: data.track.tone,
+            sourceUrl: data.track.sourceUrl || url,
+            size: blob.size,
+            metadata: data.track.metadata ?? {},
+            createdAt: new Date().toISOString(),
+            favorite: false,
+            plays: 0,
+          };
+          await saveStoredTrack(stored);
+          const verified = await getStoredTrack(stored.id);
+          if (!verified || verified.blob.size === 0) {
+            throw new Error("Device storage verification failed");
+          }
+          if (!data.remote) {
+            await api(`/api/tracks/${data.track.id}`, { method: "DELETE" }).catch(() => {});
+          }
+          await reloadDeviceTracks();
+        } catch (error) {
+          if (data.remote) {
+            const detail = error instanceof Error ? `: ${error.message}` : "";
+            throw new Error(`Download could not be saved on this device${detail}`);
+          }
+          await refreshLibrary();
+          notify("Device storage unavailable — the download remains in the server music folder");
+          return;
+        }
+      } else {
+        if (data.remote) {
+          throw new Error("This browser cannot store downloads locally; use a browser with IndexedDB support");
+        }
+        await refreshLibrary();
+      }
+      notify(`"${data.track.title}" imported`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Import failed");
+    } finally {
+      setImporting((prev) => prev.filter((item) => item !== url));
+    }
+  }, [importing, notify, refreshLibrary, reloadDeviceTracks, tracks]);
+
+  const submitImportUrl = useCallback(() => {
+    const value = importUrl.trim();
+    if (!value) return;
+    if (/^https?:\/\//i.test(value)) {
+      importTrack(value);
+    } else {
+      setImportQuery(value);
+      runImportSearch(value);
+    }
+  }, [importUrl, importTrack, runImportSearch]);
+
+  const filtered = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return tracks.filter((track) => {
+      return !term || `${track.title} ${track.artist} ${track.album}`.toLowerCase().includes(term);
+    });
+  }, [tracks, query]);
+
+  const onTimeUpdate = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    setPosition(audio.currentTime);
+  };
+
+  const onEnded = () => {
+    if (repeat === "one") {
+      const audio = audioRef.current;
+      if (audio) { audio.currentTime = 0; audio.play().catch(() => {}); }
+      return;
+    }
+    nextTrack(true);
+  };
+
+  const openMusicFolder = async () => {
+    try {
+      const response = await fetch("/api/open-folder", { method: "POST" });
+      const data = await response.json().catch(() => ({})) as { error?: string };
+      if (!response.ok) throw new Error(data.error ?? "Could not open folder");
+      notify("Opening music folder...");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Could not open folder");
+    }
+  };
+
+  const renderTrackTable = (list: LocalTrack[], emptyMessage = "No tracks yet. Import some music!") => (
+    <div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#0e1016]/80">
+      <div className="grid grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 border-b border-white/[0.06] px-4 py-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/35 md:grid-cols-[28px_minmax(0,1fr)_80px_auto]">
+        <span>#</span><span>Title</span><span className="hidden md:block">Album</span><span className="text-right">Time</span>
+      </div>
+      {list.length === 0 && (
+        <div className="px-5 py-12 text-center text-sm text-white/40">{emptyMessage}</div>
+      )}
+      {list.map((track, index) => {
+        const active = track.id === current?.id;
+        return (
+          <div key={track.id} className={`group relative grid grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 border-b border-white/[0.04] px-4 py-2.5 transition-colors last:border-0 hover:bg-white/[0.045] md:grid-cols-[28px_minmax(0,1fr)_80px_auto] ${active ? "bg-white/[0.035]" : ""}`}>
+            <button type="button" onClick={() => active ? togglePlay() : playById(track.id)} className="flex h-7 w-7 items-center justify-center text-xs text-white/35 hover:text-acid" aria-label={`Play ${track.title}`}>
+              <span className="group-hover:hidden">{active && playing ? "▶" : String(index + 1).padStart(2, "0")}</span>
+              <span className="hidden group-hover:block">{active && playing ? "❚❚" : "▶"}</span>
+            </button>
+            <div className="flex min-w-0 items-center gap-3" onDoubleClick={() => playById(track.id)}>
+              <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-white/10 to-white/5 flex items-center justify-center text-acid">
+                {track.cover ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={track.cover} alt="" className="h-10 w-10 rounded-lg object-cover" />
+                ) : (
+                  <Icon name="music" size={16} />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className={`truncate text-[13px] font-semibold ${active ? "text-acid" : "text-white/90"}`}>{track.title}</div>
+                <div className="truncate text-[11px] text-white/40">{track.artist}</div>
+              </div>
+            </div>
+            <span className="hidden truncate text-[12px] text-white/45 md:block">{track.album}</span>
+            <div className="flex items-center justify-end gap-1">
+              <span className="mr-1 text-[12px] tabular-nums text-white/40">{formatTime(track.duration)}</span>
+              <button type="button" onClick={() => toggleFavorite(track.id)} aria-label="Toggle favorite" className={`rounded-lg p-2 transition ${isFavorite(track) ? "text-acid" : "text-white/25 hover:text-white"}`}>
+                <Icon name="heart" size={14} />
+              </button>
+              <button type="button" onClick={() => deleteTrack(track.id)} aria-label="Delete" className="rounded-lg p-1.5 text-white/25 hover:text-coral">
+                <Icon name="trash" size={14} />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const renderLibrary = () => (
+    <div className="rise space-y-7">
+      <section className="noise relative overflow-hidden rounded-3xl border border-white/[0.08] bg-[#141820] px-6 py-7 md:px-9 md:py-9">
+        <div className="absolute -right-16 -top-24 h-72 w-72 rounded-full bg-acid/20 blur-[100px]" />
+        <div className="relative">
+          <div className="inline-flex items-center gap-2 rounded-full border border-acid/25 bg-acid/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-acid">
+            <Icon name="zap" size={12} /> Local-first music player
+          </div>
+          <h1 className="text-balance mt-4 text-[clamp(2rem,4.2vw,3.4rem)] font-bold leading-[1.02] tracking-[-0.045em] text-white">
+            Your music,<br /><span className="text-acid">on your terms.</span>
+          </h1>
+          <p className="mt-4 max-w-md text-sm leading-relaxed text-white/50">
+            Downloads are stored on this device — no database, no cloud. Just you and your tunes.
+          </p>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <button className="btn-primary flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold disabled:opacity-40" disabled={tracks.length === 0} onClick={() => { if (tracks.length > 0) playById(tracks[0].id); }}>
+              <Icon name="play" size={14} /> Play all
+            </button>
+            <button className="btn-ghost flex items-center gap-2 rounded-full border border-white/15 px-5 py-2.5 text-xs font-semibold text-white/80" onClick={openMusicFolder}>
+              <Icon name="folder" size={14} /> Open folder
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        {[
+          { icon: "disc" as IconName, label: "Tracks", value: String(stats.libraryCount), tone: "#8b5cf6" },
+          { icon: "download" as IconName, label: "Size", value: formatBytes(stats.totalSize), tone: "#ff8a5b" },
+          { icon: "heart" as IconName, label: "Favorites", value: String(favorites.length), tone: "#e77ad9" },
+        ].map((stat) => (
+          <div key={stat.label} className="panel rounded-2xl px-4 py-4">
+            <div className="flex items-center justify-between text-white/40">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.13em]">{stat.label}</span>
+              <Icon name={stat.icon} size={15} style={{ color: stat.tone } as CSSProperties} />
+            </div>
+            <div className="mt-3 text-2xl font-bold tracking-tight text-white">{stat.value}</div>
+          </div>
+        ))}
+      </div>
+
+      <section>
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Your collection</p>
+            <h2 className="mt-1 text-xl font-bold tracking-tight">All tracks</h2>
+          </div>
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search..."
+            className="h-9 w-48 rounded-xl border border-white/10 bg-black/30 px-3 text-sm outline-none placeholder:text-white/25 focus:border-acid/50"
+          />
+        </div>
+        {renderTrackTable(filtered)}
+      </section>
+    </div>
+  );
+
+  const renderImport = () => (
+    <div className="rise space-y-6">
+      <div>
+        <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">yt-dlp powered</p>
+        <h2 className="mt-1 text-2xl font-bold tracking-tight">Import music</h2>
+        <p className="mt-2 max-w-xl text-sm text-white/45">Paste any supported URL — downloads are saved to this device&rsquo;s storage.</p>
+      </div>
+
+      <div className="panel rounded-2xl p-5">
+        <div className="mb-4 flex items-center gap-2 text-sm font-bold"><Icon name="download" size={16} className="text-acid" /> From a link</div>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            value={importUrl}
+            onChange={(e) => setImportUrl(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && submitImportUrl()}
+            placeholder="Paste a YouTube, SoundCloud, Bandcamp URL or search..."
+            className="h-11 flex-1 rounded-xl border border-white/10 bg-black/30 px-4 text-sm outline-none placeholder:text-white/25 focus:border-acid/50"
+          />
+          <button
+            onClick={submitImportUrl}
+            disabled={!importUrl.trim() || importing.includes(importUrl.trim())}
+            className="btn-primary flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-xs font-bold disabled:opacity-40"
+          >
+            {importing.includes(importUrl.trim()) ? <Icon name="activity" size={14} /> : <Icon name="download" size={14} />}
+            {importing.includes(importUrl.trim()) ? "Fetching..." : "Fetch"}
+          </button>
+        </div>
+      </div>
+
+      <div className="panel rounded-2xl p-5">
+        <div className="mb-4 flex items-center gap-2 text-sm font-bold"><Icon name="search" size={16} className="text-violet" /> Search</div>
+        <div className="flex gap-2">
+          <input
+            value={importQuery}
+            onChange={(e) => setImportQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && runImportSearch()}
+            placeholder="Song, artist..."
+            className="h-11 flex-1 rounded-xl border border-white/10 bg-black/30 px-4 text-sm outline-none placeholder:text-white/25 focus:border-violet/60"
+          />
+          <button onClick={() => runImportSearch()} disabled={searching} className="btn-ghost flex items-center gap-2 rounded-xl border border-white/15 px-4 text-xs font-semibold text-white/75 disabled:opacity-40">
+            {searching ? <Icon name="activity" size={13} /> : <Icon name="search" size={13} />} {searching ? "Searching..." : "Search"}
+          </button>
+        </div>
+
+        {searchResults !== null && (
+          <div className="mt-4 space-y-2">
+            {searchResults.length === 0 && <div className="py-8 text-center text-sm text-white/35">No results.</div>}
+            {searchResults.map((result) => {
+              const busy = importing.includes(result.url);
+              return (
+                <div key={result.id} className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3 transition hover:border-white/[0.12]">
+                  <div className="h-12 w-12 shrink-0 rounded-lg bg-white/10 flex items-center justify-center overflow-hidden">
+                    {result.thumbnail ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={result.thumbnail} alt="" className="h-12 w-12 object-cover" />
+                    ) : (
+                      <Icon name="music" size={16} className="text-white/40" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-semibold text-white/90">{result.title}</div>
+                    <div className="truncate text-[11px] text-white/40">{result.channel}{result.duration > 0 ? ` · ${formatTime(result.duration)}` : ""}</div>
+                  </div>
+                  <button
+                    onClick={() => importTrack(result.url)}
+                    disabled={busy}
+                    className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-full border border-acid/30 px-3.5 py-1.5 text-[11px] font-semibold text-acid transition hover:bg-acid/10 disabled:opacity-40"
+                  >
+                    {busy ? <Icon name="activity" size={12} /> : <Icon name="download" size={12} />}
+                    {busy ? "Importing..." : "Import"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="rounded-2xl border border-acid/20 bg-acid/5 px-4 py-3 text-center">
+        <p className="text-sm text-white/70">Downloads are saved to: <span className="font-mono text-acid">this device&rsquo;s storage</span></p>
+      </div>
+    </div>
+  );
+
+  const renderDownloads = () => (
+    <div className="rise space-y-6">
+      <div>
+        <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Your music folder</p>
+        <h2 className="mt-1 text-2xl font-bold tracking-tight">Local Files</h2>
+        <p className="mt-2 max-w-xl text-sm text-white/45">
+          All your music is stored on this device. No cloud, no database — just files in local storage.
+        </p>
+      </div>
+      <div className="grid gap-3 md:grid-cols-2">
+        <div className="panel rounded-2xl p-5">
+          <div className="flex items-center justify-between text-white/40">
+            <span className="text-[10px] uppercase tracking-widest">Location</span>
+            <Icon name="folder" size={16} className="text-acid" />
+          </div>
+          <div className="mt-3 text-lg font-bold font-mono text-white">Device storage</div>
+          <div className="mt-3 text-[11px] text-white/35">Files persist in this browser&rsquo;s storage (IndexedDB).</div>
+        </div>
+        <div className="panel rounded-2xl p-5">
+          <div className="flex items-center justify-between text-white/40">
+            <span className="text-[10px] uppercase tracking-widest">Total size</span>
+            <Icon name="database" size={16} className="text-violet" />
+          </div>
+          <div className="mt-3 text-3xl font-bold">{formatBytes(stats.totalSize)}</div>
+          <div className="mt-1 text-[11px] text-white/35">{stats.libraryCount} tracks</div>
+        </div>
+      </div>
+      {renderTrackTable(tracks)}
+    </div>
+  );
+
+  const renderSettings = () => (
+    <div className="rise space-y-6">
+      <div>
+        <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Control room</p>
+        <h2 className="mt-1 text-2xl font-bold tracking-tight">Settings</h2>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="panel rounded-2xl p-5">
+          <div className="mb-4 flex items-center gap-2 text-sm font-bold"><Icon name="layers" size={16} className="text-acid" /> 3-Tier Architecture</div>
+          {[
+            { icon: "monitor" as IconName, name: "Presentation", detail: "Next.js + React", color: "#8b5cf6" },
+            { icon: "server" as IconName, name: "Application", detail: "API Routes + yt-dlp", color: "#9b7bff" },
+            { icon: "folder" as IconName, name: "Data", detail: "Device storage (IndexedDB)", color: "#63d6ff" },
+          ].map((tier, i) => (
+            <div key={tier.name} className="flex items-start gap-3 py-2">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10" style={{ color: tier.color, background: `${tier.color}14` }}>
+                <Icon name={tier.icon} size={17} />
+              </div>
+              <div>
+                <div className="text-[13px] font-semibold">{tier.name}</div>
+                <div className="text-[11px] text-white/40">{tier.detail}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="panel rounded-2xl p-5">
+          <div className="mb-4 flex items-center gap-2 text-sm font-bold"><Icon name="zap" size={16} className="text-coral" /> Keyboard shortcuts</div>
+          <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-[11px]">
+            {[["Space", "Play / pause"], ["← →", "Seek"], ["M", "Mute"], ["S", "Shuffle"], ["F", "Favorite"]].map(([key, label]) => (
+              <div key={key} className="flex items-center justify-between gap-2 py-1.5">
+                <span className="text-white/45">{label}</span>
+                <kbd className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-white/70">{key}</kbd>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="panel rounded-2xl p-5 lg:col-span-2">
+          <div className="mb-4 flex items-center gap-2 text-sm font-bold"><Icon name="info" size={16} className="text-sky-300" /> About</div>
+          <p className="text-[12px] leading-relaxed text-white/45">
+            Muzic is a local-first music player. Downloads are powered by yt-dlp and saved to this device&rsquo;s storage.
+            No database, no cloud sync — just you and your music.
+          </p>
+          <div className="mt-4 rounded-xl border border-acid/20 bg-acid/[0.06] px-3 py-3 text-center">
+            <div className="text-[13px] font-black tracking-tight text-acid">Muzic</div>
+            <div className="mt-0.5 text-[9px] font-semibold uppercase tracking-[0.24em] text-white/40">Local-first music player</div>
+          </div>
+          <p className="mt-3 text-center text-[10px] uppercase tracking-[0.18em] text-white/30">
+            Crafted by <span className="text-white/50">NyuysoniTechHub</span> · LeeDev
+          </p>
+        </div>
+      </div>
+      );
+
+  const renderPlaylists = () => (
+    <div className="rise space-y-6">
+    <div className="flex items-center justify-between">
+      <div>
+        <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Your collections</p>
+        <h2 className="mt-1 text-2xl font-bold tracking-tight">Playlists</h2>
+      </div>
+      <button
+        onClick={() => setShowCreatePlaylist(true)}
+        className="btn-primary flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold"
+      >
+        <Icon name="plus" size={14} /> New playlist
+      </button>
+    </div>
+
+    {playlists.length === 0 && (
+      <div className="panel rounded-2xl p-8 text-center">
+        <Icon name="list" size={32} className="mx-auto text-white/20" />
+        <p className="mt-3 text-sm text-white/40">No playlists yet. Create one or import a playlist URL from the Import tab.</p>
+      </div>
+    )}
+
+    {playlists.length > 0 && (
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {playlists.map((playlist) => (
+          <button
+            key={playlist.id}
+            onClick={() => openPlaylistDetail(playlist.id)}
+            className="panel rounded-2xl p-5 text-left transition hover:border-acid/30 hover:bg-white/[0.02]"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-white/10 to-white/5 flex items-center justify-center text-acid">
+                    {playlist.cover ? (
+                      <img src={playlist.cover} alt="" className="h-10 w-10 rounded-lg object-cover" />
+                    ) : (
+                      <Icon name="list" size={16} />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-white">{playlist.name}</div>
+                    {playlist.description && (
+                      <div className="truncate text-[11px] text-white/40">{playlist.description}</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-white/35">
+                <Icon name="disc" size={12} />
+                <span>{playlist.trackIds.length} tracks</span>
+              </div>
+            </div>
+            <div className="mt-3 flex items-center justify-between">
+              <button
+                onClick={(e) => { e.stopPropagation(); playPlaylist(playlist.trackIds); }}
+                className="btn-primary flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-bold"
+              >
+                <Icon name="play" size={12} /> Play all
+              </button>
+              <button
+                onClick={(e) => { e.stopPropagation(); deletePlaylist(playlist.id); }}
+                className="rounded-lg p-1.5 text-white/25 hover:text-coral"
+                aria-label="Delete playlist"
+              >
+                <Icon name="trash" size={12} />
+              </button>
+            </div>
+          </button>
+        ))}
+      </div>
+    )}
+  </div>
+);
+
+const renderPlaylistDetail = () => {
+  if (!playlistDetail) return renderPlaylists();
+
+  const playlistTracks = playlistDetail.trackIds
+    .map((id) => tracks.find((t) => t.id === id))
+    .filter((t): t is LocalTrack => !!t);
+
+  return (
+    <div className="rise space-y-6">
+      <button
+        onClick={() => { setPlaylistDetail(null); setView("playlists"); }}
+        className="btn-ghost flex items-center gap-2 rounded-full border border-white/15 px-4 py-2 text-[11px] font-semibold text-white/60 hover:text-white/90"
+      >
+        <Icon name="chevronDown" size={14} /> Back to playlists
+      </button>
+
+      <div className="flex flex-col md:flex-row gap-6">
+        <div className="h-64 w-64 md:h-80 md:w-80 shrink-0 rounded-2xl overflow-hidden relative">
+          {playlistDetail.cover ? (
+            <img src={playlistDetail.cover} alt="" className="h-full w-full object-cover" />
+          ) : (
+            <div className="h-full w-full bg-gradient-to-br from-acid/20 to-violet/20 flex items-center justify-center">
+              <Icon name="list" size={48} className="text-acid/50" />
+            </div>
+          )}
+          <div className="absolute inset-0 bg-gradient-to-t from-ink/90 via-ink/10 to-transparent" />
+          <div className="absolute bottom-0 left-0 right-0 p-5">
+            <div className="inline-flex items-center gap-2 rounded-full border border-acid/25 bg-acid/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-acid">
+              <Icon name="list" size={12} /> Playlist
+            </div>
+            <h2 className="mt-3 text-2xl md:text-3xl font-bold tracking-tight text-white truncate">{playlistDetail.name}</h2>
+            {playlistDetail.description && (
+              <p className="mt-2 text-sm text-white/45">{playlistDetail.description}</p>
+            )}
+            <div className="mt-3 flex items-center gap-4 text-[11px] text-white/35">
+              <span className="flex items-center gap-1"><Icon name="disc" size={12} /> {playlistDetail.trackIds.length} tracks</span>
+              <span className="flex items-center gap-1"><Icon name="clock" size={12} /> {formatTime(playlistTracks.reduce((sum, t) => sum + t.duration, 0))}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Tracks</h3>
+            <button
+              onClick={() => playPlaylist(playlistDetail.trackIds)}
+              className="btn-primary flex items-center gap-1.5 rounded-full px-4 py-2 text-[11px] font-bold"
+            >
+              <Icon name="play" size={13} /> Play all
+            </button>
+          </div>
+          {playlistTracks.length === 0 && (
+            <div className="panel rounded-2xl p-8 text-center mt-4">
+              <Icon name="disc" size={32} className="mx-auto text-white/20" />
+              <p className="mt-3 text-sm text-white/40">No tracks from this playlist are in your library yet.</p>
+            </div>
+          )}
+          {playlistTracks.length > 0 && (
+            <div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#0e1016]/80 mt-4">
+              <div className="grid grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 border-b border-white/[0.06] px-4 py-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/35 md:grid-cols-[28px_minmax(0,1fr)_80px_auto]">
+                <span>#</span><span>Title</span><span className="hidden md:block">Album</span><span className="text-right">Time</span>
+              </div>
+              {playlistTracks.map((track, index) => {
+                const active = track.id === current?.id;
+                return (
+                  <div key={track.id} className={`group relative grid grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 border-b border-white/[0.04] px-4 py-2.5 transition-colors last:border-0 hover:bg-white/[0.045] md:grid-cols-[28px_minmax(0,1fr)_80px_auto] ${active ? "bg-white/[0.035]" : ""}`}>
+                    <button type="button" onClick={() => active ? togglePlay() : playById(track.id)} className="flex h-7 w-7 items-center justify-center text-xs text-white/35 hover:text-acid" aria-label={`Play ${track.title}`}>
+                      <span className="group-hover:hidden">{active && playing ? "▶" : String(index + 1).padStart(2, "0")}</span>
+                      <span className="hidden group-hover:block">{active && playing ? "❚❚" : "▶"}</span>
+                    </button>
+                    <div className="flex min-w-0 items-center gap-3" onDoubleClick={() => playById(track.id)}>
+                      <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-white/10 to-white/5 flex items-center justify-center text-acid">
+                        {track.cover ? (
+                          <img src={track.cover} alt="" className="h-10 w-10 rounded-lg object-cover" />
+                        ) : (
+                          <Icon name="music" size={16} />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className={`truncate text-[13px] font-semibold ${active ? "text-acid" : "text-white/90"}`}>{track.title}</div>
+                        <div className="truncate text-[11px] text-white/40">{track.artist}</div>
+                      </div>
+                    </div>
+                    <span className="hidden truncate text-[12px] text-white/45 md:block">{track.album}</span>
+                    <div className="flex items-center justify-end gap-1">
+                      <span className="mr-1 text-[12px] tabular-nums text-white/40">{formatTime(track.duration)}</span>
+                      <button type="button" onClick={() => toggleFavorite(track.id)} aria-label="Toggle favorite" className={`rounded-lg p-2 transition ${isFavorite(track) ? "text-acid" : "text-white/25 hover:text-white"}`}>
+                        <Icon name="heart" size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const renderView = () => {
+    if (view === "playlists") {
+      if (playlistDetail) return renderPlaylistDetail();
+      return renderPlaylists();
+    }
+    if (view === "library") return renderLibrary();
+    if (view === "import") return renderImport();
+    if (view === "downloads") return renderDownloads();
+    if (view === "settings") return renderSettings();
+    if (view === "favorites") return (
+      <div className="rise space-y-6">
+        <div>
+          <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Your collection</p>
+          <h2 className="mt-1 text-2xl font-bold tracking-tight">Favorites</h2>
+        </div>
+        {renderTrackTable(favorites, "No favorites yet — tap the heart on any track.")}
+      </div>
+    );
+    return renderLibrary();
+  };
+
+  // Create playlist modal
+  const createPlaylistModal = showCreatePlaylist && (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={() => setShowCreatePlaylist(false)}>
+      <div className="panel w-full max-w-md mx-4 rounded-2xl p-6" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-lg font-bold">Create playlist</h3>
+          <button onClick={() => setShowCreatePlaylist(false)} className="rounded-lg p-1.5 text-white/25 hover:text-white">
+            <Icon name="x" size={18} />
+          </button>
+        </div>
+        <input
+          value={createPlaylistName}
+          onChange={(e) => setCreatePlaylistName(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && createPlaylist(createPlaylistName)}
+          placeholder="Playlist name"
+          autoFocus
+          className="h-11 w-full rounded-xl border border-white/10 bg-black/30 px-4 text-sm outline-none placeholder:text-white/25 focus:border-acid/50"
+        />
+        <div className="mt-4 flex justify-end gap-2">
+          <button onClick={() => setShowCreatePlaylist(false)} className="btn-ghost flex items-center gap-2 rounded-full border border-white/15 px-4 py-2 text-[11px] font-semibold text-white/75">
+            <Icon name="x" size={12} /> Cancel
+          </button>
+          <button
+            onClick={() => createPlaylist(createPlaylistName)}
+            disabled={!createPlaylistName.trim()}
+            className="btn-primary flex items-center gap-2 rounded-full px-4 py-2 text-[11px] font-bold disabled:opacity-40"
+          >
+            <Icon name="plus" size={12} /> Create
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-dvh w-screen flex-col overflow-hidden bg-ink text-white">
+      <audio
+        ref={audioRef}
+        preload="metadata"
+        onTimeUpdate={onTimeUpdate}
+        onLoadedMetadata={(e) => { const d = e.currentTarget.duration; if (Number.isFinite(d) && d > 0) setDuration(d); }}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={onEnded}
+        onError={() => {
+          if (!audioRef.current?.src) return;
+          setPlaying(false);
+          notify("This file can't be played — it may be missing or corrupted");
+          void refreshLibrary();
+        }}
+      />
+
+      <div className="flex min-h-0 flex-1">
+        {/* Sidebar */}
+        <aside className="hidden lg:flex w-[220px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0b0d12] px-3 pb-3 pt-5">
+          <div className="flex items-center gap-2.5 px-3">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo.png" alt="muZic" className="h-auto w-full object-contain" />
+          </div>
+
+          <nav className="mt-8 space-y-1">
+            {NAV.map((item) => (
+              <button key={item.id} onClick={() => setView(item.id)} className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[13px] font-medium transition ${view === item.id ? "bg-white/[0.08] text-white" : "text-white/45 hover:bg-white/[0.04] hover:text-white/80"}`}>
+                <Icon name={item.icon} size={17} className={view === item.id ? "text-acid" : ""} />
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.id === "favorites" && <span className="text-[10px] text-white/25">{favorites.length}</span>}
+              </button>
+            ))}
+          </nav>
+
+          <div className="mt-auto">
+            <div className="rounded-xl border border-white/[0.07] bg-[#0e1117] p-3">
+              <div className="mb-2 text-[9px] font-bold uppercase tracking-[0.14em] text-white/35">Storage</div>
+              <div className="text-[11px] text-white/50 font-mono">This device</div>
+              <div className="mt-1 text-[10px] text-white/35">{formatBytes(stats.totalSize)} · {stats.libraryCount} tracks</div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main content */}
+        <main className="flex-1 overflow-y-auto px-4 py-6 md:px-8 md:py-8">
+          <div className="mb-5 flex items-center gap-2 lg:hidden">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo.png" alt="muZic" className="h-16 w-auto max-w-[220px] object-contain" />
+          </div>
+          {renderView()}
+        </main>
+      </div>
+
+      {/* Mobile navigation */}
+      <nav className="flex shrink-0 items-stretch justify-around border-t border-white/[0.07] bg-[#0b0d12] px-1 pb-[env(safe-area-inset-bottom)] lg:hidden">
+        {NAV.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setView(item.id)}
+            className={`flex flex-1 flex-col items-center gap-1 py-2.5 text-[9px] font-semibold uppercase tracking-[0.12em] transition ${view === item.id ? "text-acid" : "text-white/40"}`}
+          >
+            <Icon name={item.icon} size={19} />
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {/* Bottom player bar */}
+      <div className="shrink-0 border-t border-white/[0.08] bg-[#0b0d12] px-4 py-3">
+        <div className="flex items-center gap-4">
+          {/* Track info */}
+          <div className="hidden min-w-0 w-48 sm:flex items-center gap-3">
+            <div className="h-12 w-12 shrink-0 rounded-lg bg-gradient-to-br from-white/10 to-white/5 flex items-center justify-center text-acid">
+              {current?.cover ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={current.cover} alt="" className="h-12 w-12 rounded-lg object-cover" />
+              ) : (
+                <Icon name="music" size={18} />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-semibold">{current?.title ?? "No track"}</div>
+              <div className="truncate text-[11px] text-white/40">{current?.artist ?? "—"}</div>
+            </div>
+          </div>
+
+          {/* Controls */}
+          <div className="flex flex-1 flex-col items-center gap-1">
+            <div className="flex items-center gap-1.5">
+              {/* Shuffle button */}
+              <button
+                onClick={() => setShuffle((s) => !s)}
+                className={`rounded-lg p-2 transition ${shuffle ? "text-acid" : "text-white/45 hover:text-white"}`}
+                aria-label="Shuffle"
+                title="Shuffle"
+              >
+                <Icon name="shuffle" size={16} />
+              </button>
+              
+              <button onClick={prevTrack} className="rounded-lg p-2 text-white/45 hover:text-white" aria-label="Previous">
+                <Icon name="skipBack" size={18} />
+              </button>
+              <button onClick={togglePlay} className="flex h-10 w-10 items-center justify-center rounded-full bg-acid text-white" aria-label="Play">
+                <Icon name={playing ? "pause" : "play"} size={18} />
+              </button>
+              <button onClick={() => nextTrack()} className="rounded-lg p-2 text-white/45 hover:text-white" aria-label="Next">
+                <Icon name="skipForward" size={18} />
+              </button>
+
+              {/* Repeat button */}
+              <button
+                onClick={() => setRepeat((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"))}
+                className={`rounded-lg p-2 transition ${repeat !== "off" ? "text-acid" : "text-white/45 hover:text-white"}`}
+                aria-label="Repeat"
+                title={`Repeat: ${repeat}`}
+              >
+                {repeat === "one" ? <Icon name="repeatOne" size={16} /> : <Icon name="repeat" size={16} />}
+              </button>
+            </div>
+            <div className="flex w-full max-w-xl items-center gap-2">
+              <span className="w-10 text-right text-[11px] tabular-nums text-white/40">{formatTime(position)}</span>
+              <input
+                type="range"
+                className="progress-range flex-1"
+                min={0}
+                max={duration || 1}
+                step={0.1}
+                value={position}
+                onChange={(e) => seek(Number(e.target.value))}
+                aria-label="Seek"
+              />
+              <span className="w-10 text-[11px] tabular-nums text-white/40">{formatTime(duration)}</span>
+            </div>
+          </div>
+
+          {/* Volume */}
+          <div className="hidden w-48 items-center gap-2 md:flex">
+            <button onClick={() => setMuted((m) => !m)} className="text-white/45 hover:text-white">
+              <Icon name={muted ? "volumeX" : "volume"} size={18} />
+            </button>
+            <input
+              type="range"
+              className="progress-range w-24"
+              min={0}
+              max={1}
+              step={0.01}
+              value={muted ? 0 : volume}
+              onChange={(e) => setVolumePersist(Number(e.target.value))}
+              aria-label="Volume"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Toast */}
+      {toast && (
+        <div role="status" aria-live="polite" className="fixed bottom-40 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-white/10 bg-[#171a22] px-4 py-2 text-sm text-white shadow-xl lg:bottom-24">
+          {toast}
+        </div>
+      )}
+
+      {createPlaylistModal}
+    </div>
+  );
+}

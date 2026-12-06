@@ -1,0 +1,40 @@
+# Build stage
+FROM node:22-alpine AS builder
+
+WORKDIR /app
+
+# Copy package files
+COPY package*.json ./
+
+# Install dependencies
+RUN npm ci --only=production
+
+# Copy source
+COPY . .
+
+# Build Next.js
+RUN npm run build
+
+# Production stage
+FROM node:22-alpine
+
+# Install Python and yt-dlp
+RUN apk add --no-cache python3 py3-pip && \
+    pip3 install yt-dlp --no-cache-dir
+
+# Create music directory
+RUN mkdir -p /app/data/audio
+
+WORKDIR /app
+
+# Copy built artifacts
+COPY --from=builder /app/.next ./.next
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/public ./public
+COPY --from=builder /app/package*.json ./
+
+# Expose port
+EXPOSE 3000
+
+# Start Next.js
+CMD ["npm", "start"]

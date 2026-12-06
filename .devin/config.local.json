@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Exec(find src)",
+      "Exec(ls)",
+      "Exec(netstat)",
+      "Exec(findstr)",
+      "Exec(docker)",
+      "Exec(powershell)",
+      "Exec(npm install)",
+      "Exec(node)",
+      "Exec(DATABASE_URL=\"postgresql://postgres:postgres@127.0.0.1:5432/app_db\" npm run)",
+      "Exec(curl)",
+      "Exec(git remote)",
+      "Exec(npx next)",
+      "Exec(npm run)",
+      "Exec(npm ls)",
+      "Exec(DATABASE_URL=\"postgres://postgres:postgres@127.0.0.1:5432/app_db\" npm run)",
+      "Exec(npx)",
+      "Exec(cat)",
+      "Exec(rm)",
+      "Exec(sed)",
+      "Exec(npm start)",
+      "Exec(sleep)",
+      "Exec(file)",
+      "Exec(cd)"
+    ]
+  }
+}
