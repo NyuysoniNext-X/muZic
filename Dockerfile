@@ -19,8 +19,12 @@ RUN npm run build
 FROM node:22-alpine
 
 # Install Python and yt-dlp
-RUN apk add --no-cache python3 py3-pip && \
-    pip3 install yt-dlp --no-cache-dir
+RUN apk add --no-cache python3 py3-pip py3-virtualenv && \
+    python3 -m venv /opt/venv && \
+    . /opt/venv/bin/activate && \
+    pip install yt-dlp --no-cache-dir && \
+    ln -s /opt/venv/bin/python /usr/local/bin/python && \
+    ln -s /opt/venv/bin/yt-dlp /usr/local/bin/yt-dlp
 
 # Create music directory
 RUN mkdir -p /app/data/audio
