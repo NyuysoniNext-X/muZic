@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: muzic
+    env: node
+    region: frankfurt  # Change to your region
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    nodeVersion: "22"
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+    disk:
+      name: music-data
+      mountPath: /app/data/audio
+      size: 5  # 5GB persistent storage
+    healthCheckPath: /api/health
