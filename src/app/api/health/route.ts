@@ -1,4 +1,4 @@
-import { ytdlpVersion, remoteMode } from "@/lib/ytdlp";
+import { ytdlpVersion } from "@/lib/ytdlp";
 import fs from "node:fs/promises";
 import { AUDIO_DIR } from "@/lib/ytdlp";
 
@@ -23,6 +23,5 @@ export async function GET() {
     musicFolder: AUDIO_DIR,
     trackCount,
     ytdlp: ytdlp ?? "unavailable",
-    downloader: remoteMode() ? "remote-api" : "local",
   });
 }

@@ -17,11 +17,13 @@ const execFileAsync = promisify(execFile);
  * Get the user's music folder for downloads.
  * On Windows: C:\Users\Username\Music\Muzic
  * On macOS/Linux: ~/Music/Muzic
- * In Docker: /app/data/audio (persistent volume)
+ * In Docker/production: /app/data/audio
  */
 export function getMusicFolder(): string {
-  // Check if we're in a Docker environment
-  if (process.env.DOCKER === "true" || process.env.NODE_ENV === "production") {
+  const isProduction = process.env.NODE_ENV === "production";
+  const isDocker = typeof process.env.HOSTNAME !== "undefined" && process.env.HOSTNAME.length > 10;
+  
+  if (isProduction || isDocker) {
     return "/app/data/audio";
   }
   
